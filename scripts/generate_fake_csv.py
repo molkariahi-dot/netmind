@@ -41,7 +41,7 @@ for classe in ["normal", "panne_dns", "hote_injoignable", "port_ferme",
     d["type_panne"] = classe
     frames.append(d)
 df = pd.concat(frames, ignore_index=True)
-bruit = rng.choice(df.index, size=int(0.05 * len(df)), replace=False)
+bruit = rng.choice(df.index[df["ping_ok"]], size=int(0.05 * len(df)), replace=False)
 df.loc[bruit, "latence_ms"] = rng.uniform(30, 80, len(bruit))
 df = df.sample(frac=1, random_state=42).reset_index(drop=True)
 df.to_csv("data/netmind_faults_fake.csv", index=False)
