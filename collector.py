@@ -1,6 +1,8 @@
 """
 NetMind - Collector (Membre 2)
-Tests réseau : ping, DNS, port. Chaque test renvoie un dict au format du contrat JSON.
+Tests réseau : ping, DNS, port, traceroute.
+Chaque test renvoie un dict au format de CONTRAT_JSON.md (noms anglais).
+collecter() convertit ces dicts en mesures au format du CSV (noms français du cahier des charges).
 Sécurité : entrées validées, liste d'arguments (jamais shell=True), timeout sur chaque test.
 Dépendance : pip install dnspython
 """
@@ -22,6 +24,19 @@ HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*"
     r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"
 )
+IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+TIME_RE = re.compile(r"<?\s*(\d+(?:[.,]\d+)?)\s*ms")
+
+TRACE_MAX_SAUTS = 15
+TRACE_TIMEOUT_MS = 1000
+
+# Colonnes officielles du CSV (cahier des charges, section 2.3)
+COLONNES_CSV = ["ping_ok", "latence_ms", "perte_pct", "dns_ok", "dns_temps_ms",
+                "port_etat", "connexion_ms", "nb_sauts", "dernier_saut_atteint",
+                "type_panne"]
+
+# Contrat JSON (anglais) -> CSV (français)
+ETAT_PORT_CSV = {"open": "ouvert", "closed": "ferme", "filtered": "filtre"}
 
 
 # ---------- Validation des entrées ----------
@@ -62,7 +77,7 @@ def test_ping(hote, nb=4, timeout_s=2):
         cmd = ["ping", "-c", str(nb), "-W", str(timeout_s), hote]
 
     res = {"test": "ping", "target": hote, "success": False, "latency_ms": None,
-           "loss_pct": None, "raw_output": "", "error": None}
+           "packet_loss": None, "raw_output": "", "error": None}
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=nb * timeout_s + 5,
@@ -71,7 +86,7 @@ def test_ping(hote, nb=4, timeout_s=2):
         sortie = p.stdout + p.stderr
         res["raw_output"] = sortie
     except subprocess.TimeoutExpired:
-        res.update(error="timeout de la commande ping", loss_pct=100.0)
+        res.update(error="timeout de la commande ping", packet_loss=100.0)
         return res
     except FileNotFoundError:
         res["error"] = "commande ping introuvable"
@@ -80,7 +95,7 @@ def test_ping(hote, nb=4, timeout_s=2):
     # Perte : premier pourcentage de la sortie (Windows FR/EN et Linux)
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", sortie)
     if m:
-        res["loss_pct"] = float(m.group(1).replace(",", "."))
+        res["packet_loss"] = float(m.group(1).replace(",", "."))
 
     # Latence moyenne
     if IS_WINDOWS:
@@ -95,7 +110,7 @@ def test_ping(hote, nb=4, timeout_s=2):
     # comme une réponse (0 % de perte) alors que la cible n'a pas répondu.
     res["success"] = res["latency_ms"] is not None
     if not res["success"]:
-        res["loss_pct"] = 100.0
+        res["packet_loss"] = 100.0
         res["error"] = "aucune réponse de la cible"
     return res
 
@@ -104,8 +119,9 @@ def test_ping(hote, nb=4, timeout_s=2):
 def test_dns(nom, serveur, timeout_s=2):
     nom = valider_hote(nom)
     ipaddress.ip_address(serveur)  # le serveur DNS doit être une IP
-    res = {"test": "dns", "target": nom, "server": serveur, "success": False,
-           "resolved_ip": None, "dns_time_ms": None, "error": None}
+    # latency_ms = temps de résolution (ou d'échec) en ms
+    res = {"test": "dns", "target": nom, "success": False, "latency_ms": None,
+           "resolved_ip": None, "server": serveur, "raw_output": "", "error": None}
 
     r = dns.resolver.Resolver(configure=False)  # n'utilise pas le DNS de Windows
     r.nameservers = [serveur]
@@ -116,6 +132,7 @@ def test_dns(nom, serveur, timeout_s=2):
     try:
         reponse = r.resolve(nom, "A")
         res["resolved_ip"] = reponse[0].to_text()
+        res["raw_output"] = reponse.rrset.to_text()
         res["success"] = True
     except dns.resolver.NXDOMAIN:
         res["error"] = "domaine inexistant"
@@ -127,7 +144,7 @@ def test_dns(nom, serveur, timeout_s=2):
         res["error"] = "timeout du serveur DNS"
     except Exception as e:
         res["error"] = f"erreur DNS : {e}"
-    res["dns_time_ms"] = _ms(debut)
+    res["latency_ms"] = _ms(debut)
     return res
 
 
@@ -135,23 +152,83 @@ def test_dns(nom, serveur, timeout_s=2):
 def test_port(hote, port, timeout_s=3):
     hote = valider_hote(hote)
     port = valider_port(port)
-    res = {"test": "port", "target": hote, "port": port, "success": False,
-           "state": None, "connect_ms": None, "error": None}
+    # state : "open", "closed" ou "filtered" (contrat). latency_ms = durée de la connexion.
+    res = {"test": "port", "target": hote, "success": False, "latency_ms": None,
+           "port": port, "state": None, "raw_output": "", "error": None}
 
     debut = time.perf_counter()
     try:
         with socket.create_connection((hote, port), timeout=timeout_s):
-            res["state"] = "ouvert"
+            res["state"] = "open"
             res["success"] = True
     except ConnectionRefusedError:      # l'hôte répond « non » : RST
-        res["state"] = "ferme"
+        res["state"] = "closed"
     except socket.timeout:              # aucune réponse : pare-feu DROP
-        res["state"] = "filtre"
+        res["state"] = "filtered"
         res["error"] = "pas de réponse (timeout)"
     except OSError as e:                # hôte injoignable, pas de route...
-        res["state"] = "filtre"
+        res["state"] = "filtered"
         res["error"] = str(e)
-    res["connect_ms"] = _ms(debut)
+    res["latency_ms"] = _ms(debut)
+    return res
+
+
+# ---------- Test 4 : traceroute ----------
+def _parser_saut(ligne):
+    """Transforme une ligne de tracert/traceroute en {"hop", "ip", "latency_ms"}."""
+    num = int(re.match(r"^\s*(\d+)", ligne).group(1))
+    reste = ligne.split(None, 1)[1] if len(ligne.split(None, 1)) > 1 else ""
+    ips = IP_RE.findall(reste)
+    temps = [float(t.replace(",", ".")) for t in TIME_RE.findall(reste)]
+    return {"hop": num,
+            "ip": ips[-1] if ips else None,
+            "latency_ms": round(sum(temps) / len(temps), 2) if temps else None}
+
+
+def test_traceroute(hote):
+    hote = valider_hote(hote)
+    if IS_WINDOWS:
+        cmd = ["tracert", "-d", "-h", str(TRACE_MAX_SAUTS),
+               "-w", str(TRACE_TIMEOUT_MS), hote]
+    else:
+        cmd = ["traceroute", "-n", "-m", str(TRACE_MAX_SAUTS),
+               "-w", str(max(1, TRACE_TIMEOUT_MS // 1000)), hote]
+
+    # success = la cible a été atteinte ; hops = liste de sauts ; last_hop = n° du dernier saut
+    res = {"test": "traceroute", "target": hote, "success": False, "latency_ms": None,
+           "hops": [], "last_hop": None, "raw_output": "", "error": None}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=TRACE_MAX_SAUTS * 3 * (TRACE_TIMEOUT_MS / 1000) + 10,
+                           encoding="cp850" if IS_WINDOWS else "utf-8",
+                           errors="replace")
+        sortie = p.stdout + p.stderr
+        res["raw_output"] = sortie
+    except subprocess.TimeoutExpired:
+        res["error"] = "timeout de la commande traceroute"
+        return res
+    except FileNotFoundError:
+        res["error"] = "commande traceroute introuvable"
+        return res
+
+    # Lignes de sauts : elles commencent par un numéro
+    lignes = [l for l in sortie.splitlines() if re.match(r"^\s*\d+\s+", l)]
+    if not lignes:
+        res["error"] = "sortie traceroute illisible"
+        return res
+
+    res["hops"] = [_parser_saut(l) for l in lignes]
+    res["last_hop"] = res["hops"][-1]["hop"]
+    res["latency_ms"] = res["hops"][-1]["latency_ms"]
+
+    # Cible atteinte = le dernier saut a l'IP de la cible
+    try:
+        ip_cible = hote if IP_RE.fullmatch(hote) else socket.gethostbyname(hote)
+    except OSError:
+        ip_cible = None
+    res["success"] = ip_cible is not None and res["hops"][-1]["ip"] == ip_cible
+    if not res["success"]:
+        res["error"] = "cible non atteinte"
     return res
 
 
@@ -160,18 +237,28 @@ def collecter(hote, port, nom_dns, serveur_dns):
     ping = test_ping(hote)
     dns_ = test_dns(nom_dns, serveur_dns)
     prt = test_port(hote, port)
+    trc = test_traceroute(hote)
     mesures = {
         "cible": hote,
         "port": prt["port"],
         "ping_ok": ping["success"],
         "latence_ms": ping["latency_ms"],
-        "perte_pct": ping["loss_pct"],
+        "perte_pct": ping["packet_loss"],
         "dns_ok": dns_["success"],
-        "dns_temps_ms": dns_["dns_time_ms"],
-        "port_etat": prt["state"],
-        "connexion_ms": prt["connect_ms"],
+        "dns_temps_ms": dns_["latency_ms"],
+        "port_etat": ETAT_PORT_CSV.get(prt["state"]),
+        "connexion_ms": prt["latency_ms"],
+        "nb_sauts": trc["last_hop"],
+        "dernier_saut_atteint": trc["success"] if trc["last_hop"] is not None else None,
     }
-    return {"mesures": mesures, "details": [ping, dns_, prt]}
+    return {"mesures": mesures, "details": [ping, dns_, prt, trc]}
+
+
+def ligne_csv(mesures, type_panne=""):
+    """Une ligne au format officiel du CSV (valeur manquante = cellule vide)."""
+    valeurs = dict(mesures, type_panne=type_panne)
+    return ",".join("" if valeurs.get(c) is None else str(valeurs[c])
+                    for c in COLONNES_CSV)
 
 
 if __name__ == "__main__":
@@ -181,6 +268,8 @@ if __name__ == "__main__":
     parser.add_argument("--dns-name", required=True, help="nom à résoudre")
     parser.add_argument("--dns-server", default="192.168.56.10", help="IP du serveur DNS")
     parser.add_argument("--details", action="store_true", help="afficher aussi le détail de chaque test")
+    parser.add_argument("--csv", action="store_true", help="afficher une ligne au format CSV")
+    parser.add_argument("--type-panne", default="", help="étiquette pour la colonne type_panne")
     args = parser.parse_args()
 
     try:
@@ -189,5 +278,9 @@ if __name__ == "__main__":
         print(json.dumps({"error": str(e)}, ensure_ascii=False))
         sys.exit(1)
 
-    sortie = resultat if args.details else resultat["mesures"]
-    print(json.dumps(sortie, indent=2, ensure_ascii=False))
+    if args.csv:
+        print(",".join(COLONNES_CSV))
+        print(ligne_csv(resultat["mesures"], args.type_panne))
+    else:
+        sortie = resultat if args.details else resultat["mesures"]
+        print(json.dumps(sortie, indent=2, ensure_ascii=False))
