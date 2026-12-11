@@ -38,5 +38,3 @@ Chaque fonction du collector renvoie un dictionnaire Python avec ces champs de b
 ```
 `state` vaut "open", "closed" ou "filtered" (timeout).
 
-## Règle
-Aucun champ ne peut être renommé ou supprimé sans prévenir l'autre membre.
