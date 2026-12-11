@@ -1,4 +1,4 @@
-import unicodedata
+﻿import unicodedata
 from pathlib import Path
 
 import joblib
@@ -24,7 +24,7 @@ def _sans_accent(s):
 def predire(mesures: dict):
     """mesures brutes (dict avec les 9 colonnes) -> (panne, probabilités)."""
     ligne = {c: mesures.get(c, np.nan) for c in COLONNES}
-    ligne["port_etat"] = _sans_accent(ligne["port_etat"])  # 'filtré' -> 'filtre'
+    ligne["port_etat"] = _sans_accent(ligne["port_etat"]) if isinstance(ligne["port_etat"], str) else ligne["port_etat"]  # 'filtré' -> 'filtre'
     X_new = pd.DataFrame([ligne], columns=COLONNES)
     modele = _charger()
     pred = modele.predict(X_new)[0]
@@ -37,11 +37,15 @@ def mesures_depuis_collector(ping: dict, dns: dict, port: dict, trace: dict) -> 
     return {
         "ping_ok": bool(ping.get("success")),
         "latence_ms": ping.get("latency_ms"),
-        "perte_pct": ping.get("loss_pct"),
+        "perte_pct": ping.get("packet_loss", ping.get("loss_pct")),
         "dns_ok": bool(dns.get("success")),
         "dns_temps_ms": dns.get("latency_ms"),
-        "port_etat": port.get("state"),            
+        "port_etat": {"open": "ouvert", "closed": "ferme", "filtered": "filtre"}.get(port.get("state"), port.get("state")),
         "connexion_ms": port.get("latency_ms"),
-        "nb_sauts": trace.get("hops"),
-        "dernier_saut_atteint": bool(trace.get("reached")),
+        "nb_sauts": len(trace.get("hops") or []),
+        "dernier_saut_atteint": bool(trace.get("success")),
     }
+
+
+
+
