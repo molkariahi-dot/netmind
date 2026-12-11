@@ -13,7 +13,8 @@ COLONNES = ["ping_ok", "latence_ms", "perte_pct", "dns_ok", "dns_temps_ms",
             "port_etat", "connexion_ms", "nb_sauts", "dernier_saut_atteint"]
 
 # Contrat JSON (collector) -> valeurs du CSV d'entraînement
-ETATS_PORT = {"open": "ouvert", "closed": "ferme", "filtered": "filtre"}
+ETATS_PORT = {"open": "ouvert", "closed": "ferme", "filtered": "filtre",
+              "ouvert": "ouvert", "ferme": "ferme", "filtre": "filtre"}
 
 _modele = None
 
